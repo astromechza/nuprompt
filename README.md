@@ -9,6 +9,8 @@ cargo install nuprompt
 # Or install the latest main branch
 cargo install --git https://github.com/astromechza/nuprompt
 
+# Or download a prebuilt binary (Apple Silicon macOS only, see below)
+
 # The following is added to the bash rc or profile:
 eval $(nuprompt bash)
 
@@ -27,6 +29,33 @@ shown are unknown rather than clean).
 
 ![img.png](img.png)
 
+### Prebuilt binary (Apple Silicon macOS)
+
+Each GitHub release carries a `nuprompt-<version>-aarch64-apple-darwin.tar.gz` plus a `.sha256` checksum. Download them
+with either `gh` (latest release, add a tag such as `0.6.0` to pin a version) or `curl`:
+
+```shell
+gh release download --repo astromechza/nuprompt --pattern '*-aarch64-apple-darwin.tar.gz*'
+
+# or
+VERSION=0.6.0; ASSET="nuprompt-${VERSION}-aarch64-apple-darwin.tar.gz"
+curl -fsSLO "https://github.com/astromechza/nuprompt/releases/download/${VERSION}/${ASSET}" \
+     -O "https://github.com/astromechza/nuprompt/releases/download/${VERSION}/${ASSET}.sha256"
+```
+
+Then verify, unpack, and put it on your `PATH`:
+
+```shell
+shasum -a 256 -c nuprompt-*-aarch64-apple-darwin.tar.gz.sha256
+tar -xzf nuprompt-*-aarch64-apple-darwin.tar.gz
+mkdir -p ~/.local/bin && mv nuprompt ~/.local/bin/
+```
+
+The binary is not signed with an Apple Developer ID, so macOS Gatekeeper will refuse to run it if it was downloaded
+through a browser. `gh` and `curl` don't mark files as quarantined, so the commands above avoid that. If you did use a
+browser, clear the flag with `xattr -d com.apple.quarantine ~/.local/bin/nuprompt`. The checksum only guards against
+a corrupted download, not a tampered release.
+
 - `$NUPROMPT_RUST_LOG=debug` will display debug logging information on stderr
 - `$NUPROMPT_GIT_TIMEOUT_MS=200` caps how long the git status scan may take (default 200, `0` for no limit). The scan costs roughly 1ms per 1000 tracked files, so this only matters in very large repos
 - `$NUPROMPT_NO_GIT=true` will disable git status detection which may increase performance if you're operating in a large git repo (empty, `0`, and `false` leave it enabled)
@@ -38,9 +67,10 @@ shown are unknown rather than clean).
 
 Because I want to.
 
-### Why no prebuilt binary releases?
+### Why only an Apple Silicon binary?
 
-I'm the only intended audience. Each version is published to [crates.io](https://crates.io/crates/nuprompt) with a matching GitHub release, so `cargo install nuprompt` is all that's needed.
+I'm the only intended audience and that's what I run. Each version is also published to
+[crates.io](https://crates.io/crates/nuprompt), so `cargo install nuprompt` works everywhere else.
 
 ### Why do you use bash and not another shell?
 
