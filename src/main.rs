@@ -1,15 +1,15 @@
+use anyhow::{Context, anyhow};
+use coarsetime::Duration;
+use gix::bstr::ByteSlice;
+use log::debug;
 use std::env::args_os;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{stdin, IsTerminal, Write};
+use std::io::{IsTerminal, Write, stdin};
 use std::ops::Deref;
 use std::os::unix::prelude::OsStrExt;
 use std::path::PathBuf;
 use std::str::FromStr;
-use anyhow::{anyhow, Context};
-use gix::bstr::ByteSlice;
-use coarsetime::Duration;
-use log::debug;
 use termcolor::{Buffer, BufferWriter, Color, ColorChoice, ColorSpec, WriteColor};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -32,10 +32,16 @@ fn main() -> Result<(), anyhow::Error> {
         Some(p) if p.eq("bash") && n_args == 2 => {
             println!("PS0='$(nuprompt ps0 $$)'\nPROMPT_COMMAND='eval $(nuprompt ps1 $$ $?)'");
             Ok(())
-        },
-        Some(p) if p.eq("ps0") && n_args == 3 => ps0(pid_arg.unwrap().deref()).context("nuprompt ps0"),
-        Some(p) if p.eq("ps1") && n_args == 4 => ps1(pid_arg.unwrap().deref(), extra_arg.unwrap().deref()).context("nuprompt ps1"),
-        _ => Err(anyhow!("nuprompt {} must be executed as either 'nuprompt ps0 <pid>' or 'nuprompt ps1 <pid> <exit code>'", VERSION))
+        }
+        Some(p) if p.eq("ps0") && n_args == 3 => {
+            ps0(pid_arg.unwrap().deref()).context("nuprompt ps0")
+        }
+        Some(p) if p.eq("ps1") && n_args == 4 => {
+            ps1(pid_arg.unwrap().deref(), extra_arg.unwrap().deref()).context("nuprompt ps1")
+        }
+        _ => Err(anyhow!(
+            "nuprompt {VERSION} must be executed as either 'nuprompt ps0 <pid>' or 'nuprompt ps1 <pid> <exit code>'"
+        )),
     }
 }
 
@@ -44,52 +50,59 @@ fn ps0(raw_pid: &OsStr) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-
 fn ps1(raw_pid: &OsStr, exit_code: &OsStr) -> Result<(), anyhow::Error> {
-
     // expect a status code as the first positional arg
-    let exit_code = Some(exit_code)
-        .filter(|a| !a.is_empty() && !a.eq(&OsStr::new("0")));
+    let exit_code = Some(exit_code).filter(|a| !a.is_empty() && !a.eq(&OsStr::new("0")));
 
     // cwd comes from libc or from the env var
-    let possible_cwd = std::env::current_dir().ok()
+    let possible_cwd = std::env::current_dir()
+        .ok()
         .or_else(|| std::env::var_os(PWD_ENVVAR).map(PathBuf::from));
 
     // try and read the start time of the previous command from a file on the system
-    let elapsed: Option<Duration> = read_elapsed_time(raw_pid)
-        .map_or_else(|e| {
-            debug!("error reading elapsed time from pid file: {}", e);
+    let elapsed: Option<Duration> = read_elapsed_time(raw_pid).map_or_else(
+        |e| {
+            debug!("error reading elapsed time from pid file: {e}");
             None
-        }, Some);
+        },
+        Some,
+    );
 
     // try and parse git status if were in a repo
     let start_time = coarsetime::Instant::now();
     let (cwd, git_bits): (PathBuf, Option<GitBits>) = match possible_cwd {
         Some(p) => {
-            match std::env::var_os(NO_GIT_ENVVAR) {
-                Some(_) => (shorted_path_buf(p), None),
-                None => {
-                    debug!("looking for git repo from working directory: {:?}", p);
-                    // gix::discover walks up parent directories to find the repo,
-                    // matching git2's Repository::open_ext upward discovery.
-                    match gix::discover(&p) {
-                        Ok(r) => (shorted_path_buf(p), Some(GitBits::from_repo(&r)?)),
-                        Err(e) => {
-                            debug!("could not open repository: {:?}", e);
-                            (shorted_path_buf(p), None)
-                        }
+            if std::env::var_os(NO_GIT_ENVVAR).is_some() {
+                (shorted_path_buf(p), None)
+            } else {
+                debug!(
+                    "looking for git repo from working directory: {}",
+                    p.display()
+                );
+                // gix::discover walks up parent directories to find the repo,
+                // matching git2's Repository::open_ext upward discovery.
+                match gix::discover(&p) {
+                    Ok(r) => (shorted_path_buf(p), Some(GitBits::from_repo(&r)?)),
+                    Err(e) => {
+                        debug!("could not open repository: {e:?}");
+                        (shorted_path_buf(p), None)
                     }
                 }
             }
-        },
+        }
         None => (PathBuf::new(), None),
     };
     debug!("scanned for git repo in {:?}", start_time.elapsed());
 
     // the username or uid:guid
-    let username = uzers::get_current_username()
-        .unwrap_or_else(|| OsString::from(format!("{}:{}", uzers::get_current_uid(), uzers::get_current_gid())));
-    debug!("found user: {:?}", username);
+    let username = uzers::get_current_username().unwrap_or_else(|| {
+        OsString::from(format!(
+            "{}:{}",
+            uzers::get_current_uid(),
+            uzers::get_current_gid()
+        ))
+    });
+    debug!("found user: {}", username.display());
 
     // prepare the buffered writer
     //
@@ -102,7 +115,11 @@ fn ps1(raw_pid: &OsStr, exit_code: &OsStr) -> Result<(), anyhow::Error> {
     // would still disable colour). This mirrors termcolor's own recommended pattern of downgrading Auto to
     // Never when stdin is not a terminal. ColorChoice::Auto still honours NO_COLOR and TERM=dumb for
     // us (termcolor only consults those, not the stream's tty status, when building a Buffer).
-    let buf_writer = BufferWriter::stdout(if stdin().is_terminal() { ColorChoice::Auto } else { ColorChoice::Never});
+    let buf_writer = BufferWriter::stdout(if stdin().is_terminal() {
+        ColorChoice::Auto
+    } else {
+        ColorChoice::Never
+    });
     let mut buffer = buf_writer.buffer();
     buffer.write_all(b"PS1='[")?;
     if let Some(exit_code) = exit_code {
@@ -114,11 +131,22 @@ fn ps1(raw_pid: &OsStr, exit_code: &OsStr) -> Result<(), anyhow::Error> {
         set_color_wrapped(&mut buffer, ColorSpec::new().set_fg(Some(Color::Cyan)))?;
         write!(buffer, "{:.2}s ", elapsed.as_f64())?;
     }
-    set_color_wrapped(&mut buffer, ColorSpec::new().set_fg(Some(Color::Cyan)).set_bold(true).set_intense(true))?;
+    set_color_wrapped(
+        &mut buffer,
+        ColorSpec::new()
+            .set_fg(Some(Color::Cyan))
+            .set_bold(true)
+            .set_intense(true),
+    )?;
     buffer.write_all(username.as_bytes())?;
     buffer.write_all(b" ")?;
     if let Some(git_bits) = git_bits {
-        set_color_wrapped(&mut buffer, ColorSpec::new().set_fg(Some(Color::Yellow)).set_intense(true))?;
+        set_color_wrapped(
+            &mut buffer,
+            ColorSpec::new()
+                .set_fg(Some(Color::Yellow))
+                .set_intense(true),
+        )?;
         write_with_escaped_quote(git_bits.head_ref.as_bytes(), &mut buffer)?;
         set_color_wrapped(&mut buffer, &ColorSpec::default())?;
         git_bits.write_elements(&mut buffer)?;
@@ -177,21 +205,21 @@ fn read_elapsed_time(raw_pid: &OsStr) -> Result<Duration, anyhow::Error> {
     fs::remove_file(&tf)?;
     let ticks = parse_stored_ticks(&contents)?;
     let now_ticks = coarsetime::Instant::now().as_ticks();
-    debug!("read start time from pid file: {} now={}", ticks, now_ticks);
+    debug!("read start time from pid file: {ticks} now={now_ticks}");
     // saturating_sub guards against a stored tick from the future or a clock reset, which would
     // otherwise underflow (panic in debug, bogus huge duration in release).
     Ok(Duration::from_ticks(now_ticks.saturating_sub(ticks)))
 }
 
-fn write_start_time(raw_pid: &OsStr) -> Result<(), anyhow::Error>{
+fn write_start_time(raw_pid: &OsStr) -> Result<(), anyhow::Error> {
     let tf = prev_start_file_path(raw_pid);
     let now_ticks = coarsetime::Instant::now().as_ticks();
     fs::write(&tf, now_ticks.to_be_bytes())?;
-    debug!("wrote start time to pid file: now={}", now_ticks);
+    debug!("wrote start time to pid file: now={now_ticks}");
     Ok(())
 }
 
-/// GitBits holds the result of scanning the git repo for current status.
+/// `GitBits` holds the result of scanning the git repo for current status.
 struct GitBits {
     head_ref: String,
     index_modified: bool,
@@ -200,7 +228,6 @@ struct GitBits {
 }
 
 impl GitBits {
-
     fn from_repo(r: &gix::Repository) -> Result<GitBits, anyhow::Error> {
         // Reproduce git2's head().shorthand() semantics exactly:
         //   * a normal branch  -> the short ref name (e.g. "main")
@@ -215,11 +242,11 @@ impl GitBits {
                 None => String::from("HEAD"),
             },
             Err(e) => {
-                debug!("error reading head ref: {}", e);
+                debug!("error reading head ref: {e}");
                 String::from("NO HEAD")
             }
         };
-        let mut gb = GitBits{
+        let mut gb = GitBits {
             head_ref,
             index_modified: false,
             worktree_modified: false,
@@ -237,7 +264,8 @@ impl GitBits {
         // dirwalk_options to None). Once that happens, untracked_files() below is a
         // documented no-op, so re-establish a default walk first to keep output
         // identical regardless of the user's config.
-        let iter = r.status(gix::progress::Discard)?
+        let iter = r
+            .status(gix::progress::Discard)?
             .index_worktree_options_mut(|opts| {
                 if opts.dirwalk_options.is_none() {
                     opts.dirwalk_options = r.dirwalk_options().ok();
@@ -251,14 +279,12 @@ impl GitBits {
             .into_iter(None)?;
         for item in iter {
             let item = item?;
-            debug!("git status: {:?}", item);
+            debug!("git status: {item:?}");
             match item {
                 gix::status::Item::TreeIndex(_) => gb.index_modified = true,
                 gix::status::Item::IndexWorktree(iw) => match iw {
-                    gix::status::index_worktree::Item::Modification { .. } => {
-                        gb.worktree_modified = true;
-                    }
-                    gix::status::index_worktree::Item::Rewrite { .. } => {
+                    gix::status::index_worktree::Item::Modification { .. }
+                    | gix::status::index_worktree::Item::Rewrite { .. } => {
                         gb.worktree_modified = true;
                     }
                     gix::status::index_worktree::Item::DirectoryContents { entry, .. } => {
@@ -293,9 +319,7 @@ impl GitBits {
         }
         Ok(())
     }
-
 }
-
 
 /// Replace a prefix of $HOME with ~ in the given path.
 fn shorted_path_buf(input: PathBuf) -> PathBuf {
@@ -306,7 +330,9 @@ fn shorted_path_buf(input: PathBuf) -> PathBuf {
 /// `shorted_path_buf` so the logic can be tested without touching the HOME env var.
 fn shorted_path_buf_with_home(input: PathBuf, home: Option<String>) -> PathBuf {
     match home.map(PathBuf::from) {
-        Some(h) if input.starts_with(&h) => PathBuf::from_str("~").unwrap().join(input.strip_prefix(h).unwrap()),
+        Some(h) if input.starts_with(&h) => PathBuf::from_str("~")
+            .unwrap()
+            .join(input.strip_prefix(h).unwrap()),
         _ => input,
     }
 }
@@ -341,7 +367,10 @@ mod tests {
     #[test]
     fn test_shorted_path_buf_with_home() {
         // prefix replaced with ~
-        assert_eq!(shorted("/home/ben/projects", Some("/home/ben")), "~/projects");
+        assert_eq!(
+            shorted("/home/ben/projects", Some("/home/ben")),
+            "~/projects"
+        );
         // exact home: prefix stripped leaves an empty remainder, so ~ joins with "" -> "~/"
         assert_eq!(shorted("/home/ben", Some("/home/ben")), "~/");
         // non-matching path left unchanged
@@ -409,8 +438,11 @@ mod tests {
     #[test]
     fn set_color_wrapped_wraps_escapes() {
         let mut buffer = Buffer::ansi();
-        set_color_wrapped(&mut buffer, ColorSpec::new().set_fg(Some(Color::Cyan)).set_bold(true))
-            .unwrap();
+        set_color_wrapped(
+            &mut buffer,
+            ColorSpec::new().set_fg(Some(Color::Cyan)).set_bold(true),
+        )
+        .unwrap();
         let out = buffer.as_slice();
 
         // sanity: termcolor actually emitted a non-printing sequence
@@ -420,7 +452,10 @@ mod tests {
 
         // no ESC byte may leak outside the \[ ... \] markers
         let inner = &out[2..out.len() - 2];
-        assert!(!inner.contains(&b'\\'), "no stray markers inside: {inner:?}");
+        assert!(
+            !inner.contains(&b'\\'),
+            "no stray markers inside: {inner:?}"
+        );
         assert!(!out[..2].contains(&ESC) && !out[out.len() - 2..].contains(&ESC));
     }
 
@@ -430,7 +465,7 @@ mod tests {
     fn set_color_wrapped_noop_without_color() {
         let mut buffer = Buffer::no_color();
         set_color_wrapped(&mut buffer, ColorSpec::new().set_fg(Some(Color::Cyan))).unwrap();
-        assert!(buffer.as_slice().is_empty());
+        assert_eq!(buffer.as_slice(), []);
     }
 
     // --- GitBits::from_repo integration tests ---------------------------------
@@ -448,11 +483,7 @@ mod tests {
     fn tmp_repo() -> PathBuf {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "nuprompt-test-{}-{}",
-            std::process::id(),
-            n
-        ));
+        let dir = std::env::temp_dir().join(format!("nuprompt-test-{}-{}", std::process::id(), n));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         git(&dir, &["init", "-q", "-b", "main"]);
@@ -468,7 +499,7 @@ mod tests {
             .status()
             .expect("git must be on PATH")
             .success();
-        assert!(ok, "git {:?} failed", args);
+        assert!(ok, "git {args:?} failed");
     }
 
     fn write(dir: &Path, name: &str, contents: &str) {
@@ -547,7 +578,10 @@ mod tests {
         git(&d, &["commit", "-q", "-m", "init"]);
         write(&d, "ign", "junk");
         let b = bits(&d);
-        assert!(!b.untracked_files, "ignored file must not count as untracked");
+        assert!(
+            !b.untracked_files,
+            "ignored file must not count as untracked"
+        );
         assert!(!b.index_modified && !b.worktree_modified);
     }
 
