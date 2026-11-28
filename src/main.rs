@@ -87,8 +87,8 @@ fn ps1(raw_pid: &OsStr, exit_code: &OsStr) -> Result<(), anyhow::Error> {
     debug!("scanned for git repo in {:?}", start_time.elapsed());
 
     // the username or uid:guid
-    let username = users::get_current_username()
-        .unwrap_or_else(|| OsString::from(format!("{}:{}", users::get_current_uid(), users::get_current_gid())));
+    let username = uzers::get_current_username()
+        .unwrap_or_else(|| OsString::from(format!("{}:{}", uzers::get_current_uid(), uzers::get_current_gid())));
     debug!("found user: {:?}", username);
 
     // prepare the buffered writer
@@ -209,12 +209,10 @@ impl GitBits {
         // shorten() can hold non-UTF-8 bytes, in which case we fall back to "?"
         // rather than panic, mirroring the old shorthand().unwrap_or("?").
         let head_ref = match r.head() {
-            Ok(h) => match h.kind {
-                gix::head::Kind::Symbolic(reference) => {
-                    reference.name.shorten().to_str().unwrap_or("?").to_owned()
-                }
-                gix::head::Kind::Detached { .. } => String::from("HEAD"),
-                gix::head::Kind::Unborn(_) => String::from("NO HEAD"),
+            Ok(h) if h.is_unborn() => String::from("NO HEAD"),
+            Ok(h) => match h.referent_name() {
+                Some(name) => name.shorten().to_str().unwrap_or("?").to_owned(),
+                None => String::from("HEAD"),
             },
             Err(e) => {
                 debug!("error reading head ref: {}", e);
