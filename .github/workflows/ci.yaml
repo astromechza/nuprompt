@@ -14,44 +14,75 @@ jobs:
   ci:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
-    - uses: actions-rust-lang/setup-rust-toolchain@v1
+    - uses: actions/checkout@v7
+    # setup-rust-toolchain also caches ~/.cargo and target/ and denies compiler warnings by default.
+    - uses: actions-rust-lang/setup-rust-toolchain@v2
+      with:
+        components: rustfmt, clippy
+    # Formatting is the cheapest check, so fail fast on it.
+    - run: cargo fmt --check
     # Run the unit tests if any exist and ensure that the lock file doesn't change. We run the tests first because they
     # provide more important feedback than the linting.
     - run: cargo test --locked
-    # Then lint the code. Allow the code to enable/disable more checks.
-    - run: cargo clippy --locked --no-deps
+    # Then lint the code, tests included. Lint levels (clippy::pedantic) are configured in Cargo.toml.
+    - run: cargo clippy --locked --no-deps --all-targets -- -D warnings
     # Build the final binary on this branch to ensure that it does build on the current architecture.
     - run: cargo build --release --locked
     # Finally, ensure that no artefacts have been created or changed. This is less necessary now that we use --locked,
     # but there may be other side effects we want to avoid.
     - run: git diff --exit-code
     # To improve our changes of success, do a dry-run publish of the crate.
-    - run: cargo publish --dry-run
+    - run: cargo publish --dry-run --locked
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions-rust-lang/setup-rust-toolchain@v2
+    # Build and test on the rust-version declared in Cargo.toml so the MSRV claim stays honest. Reading it from the
+    # manifest keeps Cargo.toml the single source of truth.
+    - run: |
+        set -eu
+        msrv=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].rust_version')
+        rustup toolchain install "${msrv}" --profile minimal
+        cargo "+${msrv}" test --locked
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    # Check Cargo.lock against the RustSec advisory database (vulnerable, unsound, or unmaintained crates).
+    - uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-audit
+    - run: cargo audit
   release:
     runs-on: ubuntu-latest
     # Only run the release job on main refs.
     if: github.ref == 'refs/heads/main'
-    needs: ci
+    needs: [ci, msrv, audit]
     # We need content write permissions to cut new releases and tags.
     permissions:
       contents: write
     steps:
-    - uses: actions/checkout@v4
-    - uses: actions-rust-lang/setup-rust-toolchain@v1
+    - uses: actions/checkout@v7
+    - uses: actions-rust-lang/setup-rust-toolchain@v2
     # The step is fairly straight forward. We set GH_TOKEN (because gh cli uses this) and then the script creates a
-    # a new release with generated notes if it does not exist.
-    - env:
+    # a new release with generated notes if it does not exist. It records whether it did so that the publish only runs
+    # for a new version; re-publishing an existing version fails and would turn every non-release main push red.
+    - id: release
+      env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
         set -exu
         version=$(cargo read-manifest | jq -r .version)
         if gh release view "${version}"; then
           echo "release already exists"
+          echo "created=false" >> "${GITHUB_OUTPUT}"
         else
           gh release create "${version}" -t "${version}" --generate-notes
+          echo "created=true" >> "${GITHUB_OUTPUT}"
         fi
     # Publish the crate to match the new release.
-    - env:
+    - if: steps.release.outputs.created == 'true'
+      env:
         CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-      run: cargo publish
+      run: cargo publish --locked
