@@ -10,6 +10,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::prelude::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use termcolor::{Buffer, BufferWriter, Color, ColorChoice, ColorSpec, WriteColor};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -18,6 +20,9 @@ const NO_GIT_ENVVAR: &str = "NUPROMPT_NO_GIT";
 const PWD_ENVVAR: &str = "PWD";
 const HOME_ENVVAR: &str = "HOME";
 const XDG_RUNTIME_DIR_ENVVAR: &str = "XDG_RUNTIME_DIR";
+const USER_CACHE_ENVVAR: &str = "NUPROMPT_USER";
+const GIT_TIMEOUT_ENVVAR: &str = "NUPROMPT_GIT_TIMEOUT_MS";
+const DEFAULT_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
 
 fn main() -> Result<(), anyhow::Error> {
     // we output some debug logs which can be turned on if needed.
@@ -27,10 +32,7 @@ fn main() -> Result<(), anyhow::Error> {
     // CLI UX.
     let args: Vec<OsString> = args_os().skip(1).collect();
     match args.as_slice() {
-        [cmd] if cmd == "bash" => {
-            println!("PS0='$(nuprompt ps0 $$)'\nPROMPT_COMMAND='eval $(nuprompt ps1 $$ $?)'");
-            Ok(())
-        }
+        [cmd] if cmd == "bash" => bash(std::io::stdout().lock()).context("nuprompt bash"),
         [cmd, pid] if cmd == "ps0" => ps0(pid).context("nuprompt ps0"),
         [cmd, pid, exit_code] if cmd == "ps1" => ps1(pid, exit_code).context("nuprompt ps1"),
         _ => Err(anyhow!(
@@ -45,6 +47,51 @@ fn is_truthy(value: Option<&OsStr>) -> bool {
     match value {
         None => false,
         Some(v) => !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("false")),
+    }
+}
+
+/// Emit the shell setup that `eval $(nuprompt bash)` runs once per shell.
+///
+/// Besides PS0 and `PROMPT_COMMAND` this exports the resolved username as `<uid>:<name>`, because the
+/// passwd lookup costs ~1ms per prompt on macOS and a shell's uid never changes. Every statement ends
+/// in `;` since the unquoted `$(...)` joins our lines with spaces; without the separators `export`
+/// would also export PS0 and `PROMPT_COMMAND`.
+fn bash(mut w: impl Write) -> Result<(), std::io::Error> {
+    if let Some(name) = uzers::get_current_username() {
+        write!(
+            w,
+            "export {USER_CACHE_ENVVAR}='{}:",
+            uzers::get_current_uid()
+        )?;
+        write_with_escaped_quote(name.as_bytes(), &mut w)?;
+        w.write_all(b"';\n")?;
+    }
+    w.write_all(b"PS0='$(nuprompt ps0 $$)';\nPROMPT_COMMAND='eval $(nuprompt ps1 $$ $?)';\n")
+}
+
+/// Username from the `<uid>:<name>` cache exported by `nuprompt bash`. It is only trusted when the
+/// uid matches ours, since the variable is inherited by shells of other users (`sudo -E`, `su -m`).
+fn cached_username(value: Option<&OsStr>, uid: u32) -> Option<OsString> {
+    let bytes = value?.as_bytes();
+    let sep = bytes.iter().position(|b| *b == b':')?;
+    let cached_uid: u32 = std::str::from_utf8(&bytes[..sep]).ok()?.parse().ok()?;
+    let name = &bytes[sep + 1..];
+    (cached_uid == uid && !name.is_empty()).then(|| OsStr::from_bytes(name).to_owned())
+}
+
+/// How long the git status scan may run before we give up and render what we have. Unset or
+/// invalid values use the default, and 0 disables the limit.
+fn git_timeout(value: Option<&OsStr>) -> Option<std::time::Duration> {
+    let Some(raw) = value else {
+        return Some(DEFAULT_GIT_TIMEOUT);
+    };
+    match raw.to_str().and_then(|v| v.parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(ms) => Some(std::time::Duration::from_millis(ms)),
+        None => {
+            debug!("ignoring invalid {GIT_TIMEOUT_ENVVAR}: {}", raw.display());
+            Some(DEFAULT_GIT_TIMEOUT)
+        }
     }
 }
 
@@ -87,7 +134,10 @@ fn ps1(raw_pid: &OsStr, exit_code: &OsStr) -> Result<(), anyhow::Error> {
                 // degrades to "no git info" rather than failing the whole prompt.
                 let git_bits = gix::discover(&p)
                     .map_err(anyhow::Error::from)
-                    .and_then(|r| GitBits::from_repo(&r))
+                    .and_then(|r| {
+                        let timeout = git_timeout(std::env::var_os(GIT_TIMEOUT_ENVVAR).as_deref());
+                        GitBits::from_repo(&r, timeout)
+                    })
                     .map_err(|e| debug!("could not read git status: {e:?}"))
                     .ok();
                 (shorted_path_buf(p), git_bits)
@@ -97,14 +147,11 @@ fn ps1(raw_pid: &OsStr, exit_code: &OsStr) -> Result<(), anyhow::Error> {
     };
     debug!("scanned for git repo in {:?}", start_time.elapsed());
 
-    // the username or uid:guid
-    let username = uzers::get_current_username().unwrap_or_else(|| {
-        OsString::from(format!(
-            "{}:{}",
-            uzers::get_current_uid(),
-            uzers::get_current_gid()
-        ))
-    });
+    // the username (cached by `nuprompt bash` where possible) or uid:gid
+    let uid = uzers::get_current_uid();
+    let username = cached_username(std::env::var_os(USER_CACHE_ENVVAR).as_deref(), uid)
+        .or_else(uzers::get_current_username)
+        .unwrap_or_else(|| OsString::from(format!("{uid}:{}", uzers::get_current_gid())));
     debug!("found user: {}", username.display());
 
     // prepare the buffered writer
@@ -255,15 +302,40 @@ fn write_ticks_file(path: &Path, ticks: u64) -> Result<(), std::io::Error> {
 }
 
 /// `GitBits` holds the result of scanning the git repo for current status.
+#[allow(clippy::struct_excessive_bools)] // independent flags, each rendered as-is
 struct GitBits {
     head_ref: String,
     index_modified: bool,
     worktree_modified: bool,
     untracked_files: bool,
+    /// The scan hit its time budget, so unset flags are unknown rather than clean.
+    incomplete: bool,
 }
 
 impl GitBits {
-    fn from_repo(r: &gix::Repository) -> Result<GitBits, anyhow::Error> {
+    /// Scan the repo, giving up on the status walk after `timeout` (if any). In very large repos the
+    /// walk is bound by one lstat per tracked file, so a budget keeps the prompt responsive.
+    fn from_repo(
+        r: &gix::Repository,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<GitBits, anyhow::Error> {
+        let interrupt = Arc::new(AtomicBool::new(false));
+        if let Some(timeout) = timeout {
+            let flag = Arc::clone(&interrupt);
+            // A sleeping thread doesn't hold up process exit, so there is nothing to cancel when
+            // the scan finishes first.
+            std::thread::spawn(move || {
+                std::thread::sleep(timeout);
+                flag.store(true, Ordering::Relaxed);
+            });
+        }
+        Self::from_repo_with_interrupt(r, &interrupt)
+    }
+
+    fn from_repo_with_interrupt(
+        r: &gix::Repository,
+        interrupt: &Arc<AtomicBool>,
+    ) -> Result<GitBits, anyhow::Error> {
         // Reproduce git2's head().shorthand() semantics exactly:
         //   * a normal branch  -> the short ref name (e.g. "main")
         //   * a detached HEAD  -> "HEAD" (git2 resolves HEAD to a direct ref)
@@ -286,6 +358,7 @@ impl GitBits {
             index_modified: false,
             worktree_modified: false,
             untracked_files: false,
+            incomplete: false,
         };
         // Status scan reduced to three booleans, matching the old git2 mapping:
         //   index_modified    <- any HEAD-vs-index (staged) change
@@ -299,8 +372,9 @@ impl GitBits {
         // dirwalk_options to None). Once that happens, untracked_files() below is a
         // documented no-op, so re-establish a default walk first to keep output
         // identical regardless of the user's config.
-        let iter = r
+        let mut iter = r
             .status(gix::progress::Discard)?
+            .should_interrupt_owned(Arc::clone(interrupt))
             .index_worktree_options_mut(|opts| {
                 if opts.dirwalk_options.is_none() {
                     opts.dirwalk_options = r.dirwalk_options().ok();
@@ -312,8 +386,13 @@ impl GitBits {
                 check_dirty: false,
             })
             .into_iter(None)?;
-        for item in iter {
-            let item = item?;
+        for item in iter.by_ref() {
+            let item = match item {
+                Ok(item) => item,
+                // An interrupted producer reports an error: that's our deadline, not a failure.
+                Err(_) if interrupt.load(Ordering::Relaxed) => break,
+                Err(e) => return Err(e.into()),
+            };
             debug!("git status: {item:?}");
             match item {
                 gix::status::Item::TreeIndex(_) => gb.index_modified = true,
@@ -332,15 +411,23 @@ impl GitBits {
             // Only the three booleans matter, so stop walking as soon as all are
             // set. This is the hot path (the prompt renders on every command) and
             // large dirty repos can otherwise enumerate thousands of entries.
-            if gb.index_modified && gb.worktree_modified && gb.untracked_files {
+            if gb.all_set() {
                 break;
             }
         }
+        // Read the flag before `iter` is dropped, as its Drop sets and then restores it.
+        gb.incomplete = !gb.all_set() && interrupt.load(Ordering::Relaxed);
+        drop(iter);
         Ok(gb)
     }
 
+    fn all_set(&self) -> bool {
+        self.index_modified && self.worktree_modified && self.untracked_files
+    }
+
     fn write_elements(&self, mut w: impl Write) -> Result<(), std::io::Error> {
-        if self.index_modified || self.worktree_modified || self.untracked_files {
+        if self.index_modified || self.worktree_modified || self.untracked_files || self.incomplete
+        {
             w.write_all(b":")?;
             if self.index_modified {
                 w.write_all(b"s")?;
@@ -350,6 +437,9 @@ impl GitBits {
             }
             if self.untracked_files {
                 w.write_all(b"u")?;
+            }
+            if self.incomplete {
+                w.write_all(b"?")?;
             }
         }
         Ok(())
@@ -415,12 +505,16 @@ mod tests {
     }
 
     fn elements(index_modified: bool, worktree_modified: bool, untracked_files: bool) -> String {
-        let gb = GitBits {
+        render(&GitBits {
             head_ref: String::from("main"),
             index_modified,
             worktree_modified,
             untracked_files,
-        };
+            incomplete: false,
+        })
+    }
+
+    fn render(gb: &GitBits) -> String {
         let mut buf: Vec<u8> = Vec::new();
         gb.write_elements(&mut buf).unwrap();
         String::from_utf8(buf).unwrap()
@@ -464,6 +558,73 @@ mod tests {
     fn parse_stored_ticks_truncated_errs() {
         // fewer than 8 bytes must error, not panic on the slice.
         assert!(parse_stored_ticks(&[0, 1, 2, 3]).is_err());
+    }
+
+    #[test]
+    fn git_bits_write_elements_incomplete() {
+        let gb = |worktree_modified| GitBits {
+            head_ref: String::from("main"),
+            index_modified: false,
+            worktree_modified,
+            untracked_files: false,
+            incomplete: true,
+        };
+        // an incomplete scan says so even when nothing was found yet
+        assert_eq!(render(&gb(false)), ":?");
+        assert_eq!(render(&gb(true)), ":d?");
+    }
+
+    #[test]
+    fn cached_username_values() {
+        let c = |v: &str, uid| cached_username(Some(OsStr::new(v)), uid);
+        assert_eq!(c("501:ben", 501), Some(OsString::from("ben")));
+        // only the first ':' separates, names may contain more
+        assert_eq!(c("501:a:b", 501), Some(OsString::from("a:b")));
+        // inherited from another user's shell
+        assert_eq!(c("501:ben", 0), None);
+        // malformed
+        assert_eq!(c("501:", 501), None);
+        assert_eq!(c("ben", 501), None);
+        assert_eq!(c("x:ben", 501), None);
+        assert_eq!(cached_username(None, 501), None);
+    }
+
+    #[test]
+    fn git_timeout_values() {
+        let t = |v: &str| git_timeout(Some(OsStr::new(v)));
+        assert_eq!(git_timeout(None), Some(DEFAULT_GIT_TIMEOUT));
+        assert_eq!(t("0"), None);
+        assert_eq!(t("50"), Some(std::time::Duration::from_millis(50)));
+        assert_eq!(t("nope"), Some(DEFAULT_GIT_TIMEOUT));
+        assert_eq!(t("-1"), Some(DEFAULT_GIT_TIMEOUT));
+    }
+
+    /// The setup must survive the README's unquoted `eval $(nuprompt bash)`: each variable is set,
+    /// and only `NUPROMPT_USER` is exported.
+    #[test]
+    fn bash_output_evals_cleanly() {
+        let mut out = Vec::new();
+        bash(&mut out).unwrap();
+        let script = format!(
+            "eval $(cat <<'EOF'\n{}EOF\n); echo \"$PS0\"; echo \"$PROMPT_COMMAND\"; echo \"${{NUPROMPT_USER:-}}\"; env | grep -c -e ^PS0= -e ^PROMPT_COMMAND= || true",
+            String::from_utf8(out).unwrap()
+        );
+        let res = Command::new("bash")
+            .args(["--norc", "-c", &script])
+            .output()
+            .unwrap();
+        assert!(res.status.success(), "{res:?}");
+        let stdout = String::from_utf8(res.stdout).unwrap();
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines[0], "$(nuprompt ps0 $$)");
+        assert_eq!(lines[1], "eval $(nuprompt ps1 $$ $?)");
+        if let Some(name) = uzers::get_current_username() {
+            assert_eq!(
+                lines[2],
+                format!("{}:{}", uzers::get_current_uid(), name.to_string_lossy())
+            );
+        }
+        assert_eq!(lines[3], "0", "PS0/PROMPT_COMMAND must not be exported");
     }
 
     #[test]
@@ -561,7 +722,7 @@ mod tests {
     // They shell out to the real `git` to build repos, then open them with gix.
 
     use std::process::Command;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::AtomicU32;
 
     /// Unique empty scratch directory for this test process.
     fn tmp_dir() -> PathBuf {
@@ -599,7 +760,7 @@ mod tests {
 
     fn bits(dir: &Path) -> GitBits {
         let repo = gix::discover(dir).expect("discover repo");
-        GitBits::from_repo(&repo).expect("from_repo")
+        GitBits::from_repo(&repo, None).expect("from_repo")
     }
 
     #[test]
@@ -689,6 +850,21 @@ mod tests {
         let d = tmp_repo();
         // freshly init'd, no commit yet -> unborn branch
         assert_eq!(bits(&d).head_ref, "NO HEAD");
+    }
+
+    #[test]
+    fn from_repo_interrupted_scan_is_incomplete() {
+        let d = tmp_repo();
+        git(&d, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let repo = gix::discover(&d).unwrap();
+        // a budget that has already expired: whatever the walk managed, unset flags are unknown
+        let expired = Arc::new(AtomicBool::new(true));
+        let b = GitBits::from_repo_with_interrupt(&repo, &expired).unwrap();
+        assert_eq!(b.head_ref, "main");
+        assert!(b.incomplete);
+        // and a generous budget completes as normal
+        let b = GitBits::from_repo(&repo, Some(std::time::Duration::from_secs(60))).unwrap();
+        assert!(!b.incomplete);
     }
 
     #[test]

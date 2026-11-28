@@ -13,15 +13,22 @@ cargo install --git https://github.com/astromechza/nuprompt
 eval $(nuprompt bash)
 
 # This expands into PS0 and PROMPT_COMMAND. PS0 captures the previous command start time, while PROMPT_COMMAND generates a
-# PS1 line with the exit code, duration, user, cwd, and git information.
+# PS1 line with the exit code, duration, user, cwd, and git information. The username is resolved once per shell and
+# cached in NUPROMPT_USER (as <uid>:<name>, ignored if the uid doesn't match) because the lookup is slow on macOS.
 
-PS0='$(nuprompt ps0 $$)'
-PROMPT_COMMAND='eval $(nuprompt ps1 $$ $?)'
+export NUPROMPT_USER='501:ben';
+PS0='$(nuprompt ps0 $$)';
+PROMPT_COMMAND='eval $(nuprompt ps1 $$ $?)';
 ```
+
+The git section shows the branch (or `HEAD` when detached, `NO HEAD` before the first commit) followed by `:` and any of
+`s` (staged changes), `d` (dirty worktree), `u` (untracked files), and `?` (the scan hit its time budget, so flags not
+shown are unknown rather than clean).
 
 ![img.png](img.png)
 
 - `$NUPROMPT_RUST_LOG=debug` will display debug logging information on stderr
+- `$NUPROMPT_GIT_TIMEOUT_MS=200` caps how long the git status scan may take (default 200, `0` for no limit). The scan costs roughly 1ms per 1000 tracked files, so this only matters in very large repos
 - `$NUPROMPT_NO_GIT=true` will disable git status detection which may increase performance if you're operating in a large git repo (empty, `0`, and `false` leave it enabled)
 - `$NO_COLOR=true` will disable coloured output (this happens automatically if stdin is not a terminal)
 
