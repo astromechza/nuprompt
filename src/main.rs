@@ -6,9 +6,9 @@ use std::env::args_os;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{IsTerminal, Write, stdin};
-use std::ops::Deref;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::prelude::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use termcolor::{Buffer, BufferWriter, Color, ColorChoice, ColorSpec, WriteColor};
 
@@ -17,6 +17,7 @@ const RUST_LOG_FILTER_ENVVAR: &str = "NUPROMPT_RUST_LOG";
 const NO_GIT_ENVVAR: &str = "NUPROMPT_NO_GIT";
 const PWD_ENVVAR: &str = "PWD";
 const HOME_ENVVAR: &str = "HOME";
+const XDG_RUNTIME_DIR_ENVVAR: &str = "XDG_RUNTIME_DIR";
 
 fn main() -> Result<(), anyhow::Error> {
     // we output some debug logs which can be turned on if needed.
@@ -24,24 +25,26 @@ fn main() -> Result<(), anyhow::Error> {
 
     // we handle args in a very basic way since this is not intended to be an interactive or iterative
     // CLI UX.
-    let n_args = args_os().len();
-    let subcommand = args_os().nth(1);
-    let pid_arg = args_os().nth(2);
-    let extra_arg = args_os().nth(3);
-    match subcommand {
-        Some(p) if p.eq("bash") && n_args == 2 => {
+    let args: Vec<OsString> = args_os().skip(1).collect();
+    match args.as_slice() {
+        [cmd] if cmd == "bash" => {
             println!("PS0='$(nuprompt ps0 $$)'\nPROMPT_COMMAND='eval $(nuprompt ps1 $$ $?)'");
             Ok(())
         }
-        Some(p) if p.eq("ps0") && n_args == 3 => {
-            ps0(pid_arg.unwrap().deref()).context("nuprompt ps0")
-        }
-        Some(p) if p.eq("ps1") && n_args == 4 => {
-            ps1(pid_arg.unwrap().deref(), extra_arg.unwrap().deref()).context("nuprompt ps1")
-        }
+        [cmd, pid] if cmd == "ps0" => ps0(pid).context("nuprompt ps0"),
+        [cmd, pid, exit_code] if cmd == "ps1" => ps1(pid, exit_code).context("nuprompt ps1"),
         _ => Err(anyhow!(
-            "nuprompt {VERSION} must be executed as either 'nuprompt ps0 <pid>' or 'nuprompt ps1 <pid> <exit code>'"
+            "nuprompt {VERSION} must be executed as either 'nuprompt bash', 'nuprompt ps0 <pid>', or 'nuprompt ps1 <pid> <exit code>'"
         )),
+    }
+}
+
+/// Whether an env var is set to a truthy value. Unset, empty, "0", and "false" (any case) are
+/// falsy so that e.g. `NUPROMPT_NO_GIT=false` does what it says.
+fn is_truthy(value: Option<&OsStr>) -> bool {
+    match value {
+        None => false,
+        Some(v) => !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("false")),
     }
 }
 
@@ -72,7 +75,7 @@ fn ps1(raw_pid: &OsStr, exit_code: &OsStr) -> Result<(), anyhow::Error> {
     let start_time = coarsetime::Instant::now();
     let (cwd, git_bits): (PathBuf, Option<GitBits>) = match possible_cwd {
         Some(p) => {
-            if std::env::var_os(NO_GIT_ENVVAR).is_some() {
+            if is_truthy(std::env::var_os(NO_GIT_ENVVAR).as_deref()) {
                 (shorted_path_buf(p), None)
             } else {
                 debug!(
@@ -80,14 +83,14 @@ fn ps1(raw_pid: &OsStr, exit_code: &OsStr) -> Result<(), anyhow::Error> {
                     p.display()
                 );
                 // gix::discover walks up parent directories to find the repo,
-                // matching git2's Repository::open_ext upward discovery.
-                match gix::discover(&p) {
-                    Ok(r) => (shorted_path_buf(p), Some(GitBits::from_repo(&r)?)),
-                    Err(e) => {
-                        debug!("could not open repository: {e:?}");
-                        (shorted_path_buf(p), None)
-                    }
-                }
+                // matching git2's Repository::open_ext upward discovery. Any git error
+                // degrades to "no git info" rather than failing the whole prompt.
+                let git_bits = gix::discover(&p)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|r| GitBits::from_repo(&r))
+                    .map_err(|e| debug!("could not read git status: {e:?}"))
+                    .ok();
+                (shorted_path_buf(p), git_bits)
             }
         }
         None => (PathBuf::new(), None),
@@ -186,8 +189,23 @@ fn set_color_wrapped(buffer: &mut Buffer, spec: &ColorSpec) -> Result<(), std::i
     Ok(())
 }
 
-fn prev_start_file_path(raw_pid: &OsStr) -> PathBuf {
-    std::env::temp_dir().join(format!("NUPROMPT_{}_prev_start", raw_pid.to_string_lossy()))
+/// Location of the file holding the previous command's start time for the given shell pid.
+///
+/// Prefers `$XDG_RUNTIME_DIR` (per-user, mode 0700) and falls back to the system temp dir. The uid
+/// is part of the name so users sharing `/tmp` never collide, and the pid must parse as a number so
+/// it can't smuggle path separators into the name.
+fn prev_start_file_path(raw_pid: &OsStr) -> Result<PathBuf, anyhow::Error> {
+    let pid: u32 = raw_pid
+        .to_str()
+        .and_then(|p| p.parse().ok())
+        .ok_or_else(|| anyhow!("invalid pid argument: {}", raw_pid.display()))?;
+    let dir = std::env::var_os(XDG_RUNTIME_DIR_ENVVAR)
+        .filter(|d| !d.is_empty())
+        .map_or_else(std::env::temp_dir, PathBuf::from);
+    Ok(dir.join(format!(
+        "NUPROMPT_{}_{pid}_prev_start",
+        uzers::get_current_uid()
+    )))
 }
 
 /// Parse the stored tick count from the prev-start file contents. The file holds a u64 encoded as
@@ -200,7 +218,7 @@ fn parse_stored_ticks(contents: &[u8]) -> Result<u64, anyhow::Error> {
 }
 
 fn read_elapsed_time(raw_pid: &OsStr) -> Result<Duration, anyhow::Error> {
-    let tf = prev_start_file_path(raw_pid);
+    let tf = prev_start_file_path(raw_pid)?;
     let contents = fs::read(&tf)?;
     fs::remove_file(&tf)?;
     let ticks = parse_stored_ticks(&contents)?;
@@ -212,11 +230,28 @@ fn read_elapsed_time(raw_pid: &OsStr) -> Result<Duration, anyhow::Error> {
 }
 
 fn write_start_time(raw_pid: &OsStr) -> Result<(), anyhow::Error> {
-    let tf = prev_start_file_path(raw_pid);
+    let tf = prev_start_file_path(raw_pid)?;
     let now_ticks = coarsetime::Instant::now().as_ticks();
-    fs::write(&tf, now_ticks.to_be_bytes())?;
+    write_ticks_file(&tf, now_ticks)?;
     debug!("wrote start time to pid file: now={now_ticks}");
     Ok(())
+}
+
+/// Write the tick count as 8 big-endian bytes, replacing any existing entry at `path`.
+///
+/// We remove first and then `create_new` (`O_CREAT|O_EXCL`), which refuses to follow a symlink
+/// planted at the path. A plain `fs::write` would follow it and clobber the target.
+fn write_ticks_file(path: &Path, ticks: u64) -> Result<(), std::io::Error> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(&ticks.to_be_bytes())
 }
 
 /// `GitBits` holds the result of scanning the git repo for current status.
@@ -431,6 +466,57 @@ mod tests {
         assert!(parse_stored_ticks(&[0, 1, 2, 3]).is_err());
     }
 
+    #[test]
+    fn is_truthy_values() {
+        assert!(!is_truthy(None));
+        for falsy in ["", "0", "false", "FALSE", "False"] {
+            assert!(
+                !is_truthy(Some(OsStr::new(falsy))),
+                "{falsy:?} must be falsy"
+            );
+        }
+        for truthy in ["1", "true", "yes", "anything"] {
+            assert!(
+                is_truthy(Some(OsStr::new(truthy))),
+                "{truthy:?} must be truthy"
+            );
+        }
+    }
+
+    #[test]
+    fn prev_start_file_path_rejects_non_numeric_pid() {
+        assert!(prev_start_file_path(OsStr::new("../../etc/passwd")).is_err());
+        assert!(prev_start_file_path(OsStr::new("")).is_err());
+        let p = prev_start_file_path(OsStr::new("1234")).unwrap();
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            name,
+            format!("NUPROMPT_{}_1234_prev_start", uzers::get_current_uid())
+        );
+    }
+
+    #[test]
+    fn write_ticks_file_round_trips_and_overwrites() {
+        let d = tmp_dir();
+        let f = d.join("ticks");
+        write_ticks_file(&f, 1).unwrap();
+        write_ticks_file(&f, 99).unwrap();
+        assert_eq!(parse_stored_ticks(&fs::read(&f).unwrap()).unwrap(), 99);
+    }
+
+    #[test]
+    fn write_ticks_file_does_not_follow_symlink() {
+        let d = tmp_dir();
+        let victim = d.join("victim");
+        write(&d, "victim", "precious");
+        let f = d.join("ticks");
+        std::os::unix::fs::symlink(&victim, &f).unwrap();
+        write_ticks_file(&f, 7).unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
+        assert!(!fs::symlink_metadata(&f).unwrap().file_type().is_symlink());
+        assert_eq!(parse_stored_ticks(&fs::read(&f).unwrap()).unwrap(), 7);
+    }
+
     const ESC: u8 = 0x1b;
 
     /// When color is enabled, the emitted SGR sequence must be wrapped in
@@ -474,18 +560,23 @@ mod tests {
     // head-ref and three-boolean semantics we depend on against future upgrades.
     // They shell out to the real `git` to build repos, then open them with gix.
 
-    use std::path::Path;
     use std::process::Command;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    /// Unique scratch directory, git-initialised, with deterministic identity so
-    /// commits work without relying on the host's git config.
-    fn tmp_repo() -> PathBuf {
+    /// Unique empty scratch directory for this test process.
+    fn tmp_dir() -> PathBuf {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("nuprompt-test-{}-{}", std::process::id(), n));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Unique scratch directory, git-initialised, with deterministic identity so
+    /// commits work without relying on the host's git config.
+    fn tmp_repo() -> PathBuf {
+        let dir = tmp_dir();
         git(&dir, &["init", "-q", "-b", "main"]);
         git(&dir, &["config", "user.name", "t"]);
         git(&dir, &["config", "user.email", "t@t"]);
