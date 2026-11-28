@@ -3,7 +3,7 @@
 My new bash prompt. Replacing <https://github.com/astromechza/prompt>.
 
 ```shell
-# Install from crates.io (requires Rust 1.95+)
+# Install from crates.io (requires Rust 1.100+)
 cargo install nuprompt
 
 # Or install the latest main branch
