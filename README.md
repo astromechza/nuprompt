@@ -3,7 +3,10 @@
 My new bash prompt. Replacing <https://github.com/astromechza/prompt>.
 
 ```shell
-# Install via cargo
+# Install from crates.io (requires Rust 1.95+)
+cargo install nuprompt
+
+# Or install the latest main branch
 cargo install --git https://github.com/astromechza/nuprompt
 
 # The following is added to the bash rc or profile:
@@ -19,7 +22,7 @@ PROMPT_COMMAND='eval $(nuprompt ps1 $$ $?)'
 ![img.png](img.png)
 
 - `$NUPROMPT_RUST_LOG=debug` will display debug logging information on stderr
-- `$NUPROMPT_NO_GIT=true` will disable git status detection which may increase performance if you're operating in a large git repo
+- `$NUPROMPT_NO_GIT=true` will disable git status detection which may increase performance if you're operating in a large git repo (empty, `0`, and `false` leave it enabled)
 - `$NO_COLOR=true` will disable coloured output (this happens automatically if stdin is not a terminal)
 
 ## FAQ
@@ -28,9 +31,9 @@ PROMPT_COMMAND='eval $(nuprompt ps1 $$ $?)'
 
 Because I want to.
 
-### Why no cargo crate and binary releases?
+### Why no prebuilt binary releases?
 
-I'm the only intended audience. I can install or build it via `cargo install --git` when needed.
+I'm the only intended audience. Each version is published to [crates.io](https://crates.io/crates/nuprompt) with a matching GitHub release, so `cargo install nuprompt` is all that's needed.
 
 ### Why do you use bash and not another shell?
 
@@ -56,6 +59,6 @@ Let's start with what I want to represent in my prompt:
 
 Firstly, lets assume that `PS1` is set by `PROMPT_COMMAND` in some way. Either, by having a bash function to capture the output, or by outputting some `eval`-able expression that sets it. So this can capture (3) and calculate (1), (2), and (4).
 
-Then, we need to capture the time of the previous command. We can do this by using `PS0` to store the start time of a command in a temporary file associated with the shell process id. The bash special parameter `${$}` can be used to capture the PID and then write this to a temporary file. Then in our main prompt, we'll try to read this file and use the contents to calculate an elapsed time.
+Then, we need to capture the time of the previous command. We can do this by using `PS0` to store the start time of a command in a temporary file associated with the shell process id (under `$XDG_RUNTIME_DIR` when set, otherwise the system temp dir). The bash special parameter `${$}` can be used to capture the PID and then write this to a temporary file. Then in our main prompt, we'll try to read this file and use the contents to calculate an elapsed time.
 
 This leaves us with the form of `PROMPT_COMMAND='eval $(nuprompt ps1 ${$} ${?})` (with `${?}` capturing the previous exit code, and `${$}` capturing the shell process id). One thing I did in the previous version of my prompt was to insert a newline if the prompt wasn't at the left hand margin. This could happen if the previous command output _didn't_ have a newline itself, however, after using this for some time I found that it wasn't clever enough and would frequently break commands if I typed them too fast.
